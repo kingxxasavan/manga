@@ -12,6 +12,33 @@ SUMMARY_PROMPT = (
 )
 
 
+async def backfill_vectors(memory: Memory, router) -> int:
+    """Gives vectors to memories that have none for the embedding model in use.
+    When no model can embed, says so in the event log instead of quietly doing
+    nothing: without vectors, recall falls back to word match only."""
+    try:
+        probe = await router.embed(["probe"])
+    except Exception as e:
+        probe, why = None, f"{type(e).__name__}: {e}"
+    else:
+        why = "; ".join(f"{k}: {v}" for k, v in getattr(router, "last_errors", {}).items()) or "no embedding model is set"
+    if not probe:
+        memory.log("embed_unavailable", {"error": why[:300]})
+        return 0
+    tag, done = probe[0], 0
+    while True:
+        missing = memory.missing_vectors(tag)
+        if not missing:
+            break
+        result = await router.embed([m.text for m in missing])
+        if not result or result[0] != tag:
+            break
+        for row, vec in zip(missing, result[1]):
+            memory.set_vector(row.id, tag, vec)
+        done += len(missing)
+    return done
+
+
 async def consolidate(memory: Memory, router) -> dict:
     report = {"summaries": 0, "embedded": 0, "merged": 0, "decayed": 0, "style": 0}
     report["style"] = int(await distill_style(memory, router))
@@ -32,23 +59,7 @@ async def consolidate(memory: Memory, router) -> dict:
             memory.set_summary(session["id"], reply.content.strip(), fresh[-1]["id"])
             report["summaries"] += 1
 
-    # Give vectors to memories that have none for the current embedding model.
-    try:
-        probe = await router.embed(["probe"])
-    except Exception:
-        probe = None
-    if probe:
-        tag = probe[0]
-        while True:
-            missing = memory.missing_vectors(tag)
-            if not missing:
-                break
-            result = await router.embed([m.text for m in missing])
-            if not result or result[0] != tag:
-                break
-            for row, vec in zip(missing, result[1]):
-                memory.set_vector(row.id, tag, vec)
-            report["embedded"] += len(missing)
+    report["embedded"] = await backfill_vectors(memory, router)
 
     for row in memory.list(limit=500):
         current = memory.get(row.id)

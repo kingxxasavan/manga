@@ -180,8 +180,15 @@ class Attention:
                 return Decision(True, text, "request")
             if verdict is False and not self.in_follow_up():
                 return Decision(False, text, "chatter")
-            verdict = await self._judge(text, history) if self._use_judge else None
-            if verdict is not None:
+            if self._use_judge:
+                verdict = await self._judge(text, history)
+                if verdict is None:
+                    # Anexis change: fail closed. In smart mode every utterance
+                    # heard renews the follow-up window, so falling through to
+                    # "in follow-up, accept" let a noisy room through as commands
+                    # whenever the judge could not answer, and each one cancelled
+                    # the reply in progress. Saying the name always still works.
+                    return Decision(False, text, "judge_unavailable")
                 return Decision(verdict, text, "judge" if verdict else "none")
         if self.in_follow_up():
             return Decision(True, text, "follow_up")
@@ -203,9 +210,9 @@ class Attention:
             async with asyncio.timeout(self._judge_timeout_s):
                 answer = await self._llm.complete(messages, chain="judge", max_tokens=3)
         except Exception as exc:
-            log.warning("attention judge unavailable (%s), treating as wake mode", type(exc).__name__)
+            log.warning("attention judge unavailable (%s), ignoring speech without the wake word", type(exc).__name__)
             return None
         if not answer.strip():
-            log.warning("attention judge returned nothing, treating as wake mode")
+            log.warning("attention judge returned nothing, ignoring speech without the wake word")
             return None
         return YES.match(answer) is not None

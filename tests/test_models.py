@@ -122,7 +122,7 @@ async def test_the_models_routes(live, settings, monkeypatch):
     _, client = await live()
     async with httpx.AsyncClient(base_url=client.url) as http:
         state = (await http.get("/models")).json()
-        assert [p["name"] for p in state["providers"]] == ["ollama", "nvidia", "ollama-cloud"]
+        assert [p["name"] for p in state["providers"]] == ["nvidia", "ollama-cloud", "ollama"]
         saved = await http.post("/models", json={"providers": [{"name": "ollama", "enabled": True, "models": {"chat": "qwen3:8b"}}]})
         assert saved.json()["saved"] and saved.json()["restart"]
         assert (await http.post("/models", json={"providers": []})).status_code == 400

@@ -9,7 +9,7 @@ import time
 from datetime import date, datetime, timedelta
 
 from anexis.memory.store import KINDS
-from anexis.tools.base import SAFE, Tool, ToolContext, params, text
+from anexis.tools.base import DANGER, SAFE, Tool, ToolContext, params, text
 
 ITEM_TYPES = ("note", "todo", "assignment", "reminder")
 
@@ -183,6 +183,7 @@ TOOLS = [
     Tool("list_items", "List the owner's notes, todos, homework, school assignments and reminders, soonest due first. Use for what is due, what they have to do, deadlines and this week.",
          params(type={"type": "string", "enum": list(ITEM_TYPES)}, include_done={"type": "boolean"}), list_items),
     Tool("complete_item", "Mark a todo, assignment or reminder as done.", _ID, complete_item),
-    Tool("delete_item", "Delete a note, todo, assignment or reminder.", _ID, delete_item),
+    # Deleting the owner's data asks first (and the delete syncs to the other copy).
+    Tool("delete_item", "Delete a note, todo, assignment or reminder.", _ID, delete_item, tier=DANGER),
 ]
-assert all(t.tier == SAFE for t in TOOLS)
+assert all(t.tier == SAFE for t in TOOLS if t.name != "delete_item")

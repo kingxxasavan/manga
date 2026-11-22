@@ -1,15 +1,42 @@
 from anexis.config import load_settings
 
+NVIDIA_ONLY = '[[providers]]\nname = "nvidia"\nbase_url = "https://x/v1"\napi_key_env = "K"\n[providers.models]\nchat = "m1"\n'
 
-def test_defaults_put_ollama_first_and_skip_nvidia_without_a_key(tmp_path):
+
+def test_without_cloud_keys_only_local_ollama_is_active(tmp_path):
     s = load_settings(env={"ANEXIS_HOME": str(tmp_path)}, config_path=None)
     assert [p.name for p in s.active_providers()] == ["ollama"]
 
 
-def test_nvidia_becomes_active_once_its_key_is_set(tmp_path):
+def test_nvidia_is_primary_and_ollama_cloud_the_fallback_once_their_keys_are_set(tmp_path):
     s = load_settings(env={"ANEXIS_HOME": str(tmp_path), "NVIDIA_API_KEY": "nvapi-x"}, config_path=None)
-    assert [p.name for p in s.active_providers()] == ["ollama", "nvidia"]
-    assert s.active_providers()[1].api_key == "nvapi-x"
+    assert [p.name for p in s.active_providers()] == ["nvidia", "ollama"]
+    assert s.active_providers()[0].api_key == "nvapi-x"
+    both = load_settings(env={"ANEXIS_HOME": str(tmp_path), "NVIDIA_API_KEY": "n", "OLLAMA_API_KEY": "o"}, config_path=None)
+    assert [p.name for p in both.active_providers()] == ["nvidia", "ollama-cloud", "ollama"]
+
+
+def test_default_cloud_providers_name_no_models_the_scout_finds_them(tmp_path):
+    s = load_settings(env={"ANEXIS_HOME": str(tmp_path), "NVIDIA_API_KEY": "n", "OLLAMA_API_KEY": "o"}, config_path=None)
+    assert {p.name: p.models for p in s.providers}["nvidia"] == {}
+    assert {p.name: p.models for p in s.providers}["ollama-cloud"] == {}
+
+
+def test_a_hand_written_config_gets_ollama_cloud_as_fallback_when_its_key_is_set(tmp_path):
+    cfg = tmp_path / "anexis.toml"
+    cfg.write_text(NVIDIA_ONLY)
+    s = load_settings(env={"ANEXIS_HOME": str(tmp_path), "K": "k", "OLLAMA_API_KEY": "o"}, config_path=cfg)
+    assert [p.name for p in s.active_providers()] == ["nvidia", "ollama-cloud"]
+    assert s.active_providers()[1].api_key == "o" and s.active_providers()[1].models == {}
+    without_key = load_settings(env={"ANEXIS_HOME": str(tmp_path), "K": "k"}, config_path=cfg)
+    assert [p.name for p in without_key.active_providers()] == ["nvidia"]
+
+
+def test_the_automatic_fallback_can_be_turned_off(tmp_path):
+    cfg = tmp_path / "anexis.toml"
+    cfg.write_text("[llm]\nauto_fallback = false\n" + NVIDIA_ONLY)
+    s = load_settings(env={"ANEXIS_HOME": str(tmp_path), "K": "k", "OLLAMA_API_KEY": "o"}, config_path=cfg)
+    assert [p.name for p in s.active_providers()] == ["nvidia"]
 
 
 def test_toml_file_overrides_defaults(tmp_path):
@@ -29,7 +56,7 @@ def test_dotenv_is_read_but_never_beats_the_real_environment(tmp_path):
     (tmp_path / ".env").write_text('# comment\nNVIDIA_API_KEY="from-file"\nANEXIS_TOKEN=abc\n')
     s = load_settings(env={"ANEXIS_HOME": str(tmp_path), "ANEXIS_TOKEN": "real"}, config_path=None)
     assert s.token == "real"
-    assert s.active_providers()[1].api_key == "from-file"
+    assert s.active_providers()[0].name == "nvidia" and s.active_providers()[0].api_key == "from-file"
 
 
 def test_refuses_to_listen_on_the_network_without_a_token(tmp_path):

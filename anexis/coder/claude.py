@@ -8,7 +8,6 @@ back as a failed run, as a "successful" run flagged is_error, or as plain text.
 from __future__ import annotations
 
 import json
-import os
 import re
 import time
 from dataclasses import dataclass
@@ -178,7 +177,10 @@ class ClaudeRunner:
         self.memory = memory
 
     def _env(self) -> dict:
-        env = dict(os.environ)
+        # Claude Code needs its own key or sign in, nothing else secret: never the Anexis token.
+        from anexis.security.env import safe_env
+
+        env = safe_env(allow=(*getattr(self.settings, "pass_env", ()), "ANTHROPIC_API_KEY"))
         if self.settings.env.get("ANTHROPIC_API_KEY"):
             env["ANTHROPIC_API_KEY"] = self.settings.env["ANTHROPIC_API_KEY"]
         return env

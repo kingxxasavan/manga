@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import time
 import uuid
 from contextlib import asynccontextmanager
 
@@ -18,6 +19,7 @@ from anexis.core.agent import MODES
 from anexis.core.doctor import doctor
 from anexis.memory.store import KINDS
 from anexis.profile.about import export_profile, import_profile, save_profile_file
+from anexis.security.remote import RemoteGuard
 from anexis.tools.builtin.core import due_soon
 
 PUBLIC = ("/", "/ui")  # the deck's own files hold no secrets, everything else needs the token
@@ -89,6 +91,8 @@ def create_app(anexis) -> FastAPI:
     app = FastAPI(title=settings.name, lifespan=lifespan, dependencies=[Depends(authorized)])
     app.state.anexis = anexis
     app.add_middleware(LocalOnly, settings=settings)
+    # Added last, so it runs first: off-machine clients never reach PC control.
+    app.add_middleware(RemoteGuard, settings=settings)
 
     @app.get("/")
     async def home():
@@ -121,9 +125,41 @@ def create_app(anexis) -> FastAPI:
         if not text:
             raise HTTPException(400, "Nothing to say")
         mode = body.get("mode") if body.get("mode") in MODES else None
-        queue: asyncio.Queue = asyncio.Queue()
         # The session exists before the turn starts, so stop can name it.
         sid = anexis.memory.ensure_session(body.get("session_id"), mode)
+        return stream_turn(sid, lambda emit, confirm: anexis.agent.run_turn(sid, text, emit, confirm, mode))
+
+    @app.post("/tasks/{task_id}/resume")
+    async def task_resume(task_id: str):
+        """Carries on with a task that was cut off, streamed like a chat reply."""
+        task = anexis.tasks.get(task_id)
+        if task is None:
+            raise HTTPException(404, "No such task")
+        if not task["resumable"]:
+            raise HTTPException(409, f"This task is {task['status']} and cannot be resumed")
+        sid = anexis.memory.ensure_session(task["session_id"])
+        if sid in turns:
+            raise HTTPException(409, "Something is already running in that conversation")
+        return stream_turn(sid, lambda emit, confirm: anexis.agent.resume(task_id, emit, confirm))
+
+    @app.post("/tasks/{task_id}/cancel")
+    async def task_cancel(task_id: str):
+        """Stops a running task, or marks one that was cut off as not to be resumed."""
+        task = anexis.tasks.get(task_id)
+        if task is None:
+            raise HTTPException(404, "No such task")
+        running = turns.get(task["session_id"])
+        if running and task["status"] in ("running", "awaiting_approval"):
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+        elif task["status"] in ("interrupted", "failed", "running", "awaiting_approval"):
+            anexis.tasks.set_status(task_id, "cancelled", error="cancelled by the owner")
+        return anexis.tasks.get(task_id)
+
+    def stream_turn(sid: str, work):
+        """Runs one turn in the background and streams its events as NDJSON.
+        Risky tools ask through the stream; hanging up stops the turn."""
+        queue: asyncio.Queue = asyncio.Queue()
 
         async def confirm(tool, args, reason) -> bool:
             ask_id = uuid.uuid4().hex[:10]
@@ -139,7 +175,7 @@ def create_app(anexis) -> FastAPI:
 
         async def run() -> None:
             try:
-                await anexis.agent.run_turn(sid, text, queue.put_nowait, confirm, mode)
+                await work(queue.put_nowait, confirm)
             except asyncio.CancelledError:
                 queue.put_nowait({"type": "stopped", "session_id": sid})
             except Exception as e:  # keep the server up whatever a turn does
@@ -164,6 +200,45 @@ def create_app(anexis) -> FastAPI:
                     task.cancel()  # the owner hung up, stop working
 
         return StreamingResponse(stream(), media_type="application/x-ndjson")
+
+    # ---- gateway, tasks, audit, provenance --------------------------------
+    @app.get("/usage")
+    async def usage(days: float = 7):
+        """Model calls and tokens per provider, model and job (the usage dashboard's data)."""
+        return anexis.memory.usage_summary(time.time() - max(0.0, days) * 86400)
+
+    @app.get("/models/health")
+    async def models_health():
+        router = anexis.router
+        return {"providers": router.health() if hasattr(router, "health") else [],
+                "last_switch": getattr(router, "last_switch", None),
+                "scout": getattr(getattr(anexis, "scout", None), "last_report", {})}
+
+    @app.post("/scout")
+    async def scout(body: dict | None = None):
+        return await anexis.scout_now(force=bool((body or {}).get("force")))
+
+    @app.get("/tasks")
+    async def tasks_list(status: str = ""):
+        return anexis.tasks.list(status or None)
+
+    @app.get("/tasks/{task_id}")
+    async def task_get(task_id: str):
+        task = anexis.tasks.get(task_id)
+        if task is None:
+            raise HTTPException(404, "No such task")
+        return task
+
+    @app.get("/audit")
+    async def audit(limit: int = 100, tool: str = ""):
+        return anexis.memory.audit_entries(min(max(1, limit), 1000), tool or None)
+
+    @app.get("/memory/{memory_id}/why")
+    async def memory_why(memory_id: int):
+        found = anexis.memory.provenance(memory_id)
+        if found is None:
+            raise HTTPException(404, "No such memory")
+        return found
 
     @app.post("/chat/stop")
     async def chat_stop(body: dict | None = None):

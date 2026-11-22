@@ -25,7 +25,7 @@ import httpx
 
 from anexis.config import REPO_ROOT, Settings
 from anexis.desktop import watch
-from anexis.platform import kill_tree, spawn_kwargs, stop_process
+from anexis.platform import KillOnClose, kill_tree, spawn_kwargs, stop_process
 
 RESTART_CODE = 75
 CRASH_WINDOW = 60.0   # this many seconds ...
@@ -55,6 +55,7 @@ class Supervisor:
         self.crashes: list[float] = []
         self.waiting_for_fix = False
         self.log_path = settings.home / "server.log"
+        self.job = KillOnClose()
 
     # ---- talking to whoever started us -------------------------------------
     def state(self, state: str, **more) -> None:
@@ -96,6 +97,10 @@ class Supervisor:
                 self.command, cwd=str(REPO_ROOT), env=env, stdin=subprocess.DEVNULL,
                 stdout=log, stderr=log, **spawn_kwargs(),
             )
+            # On Windows the brain (and all it starts) dies with this process,
+            # even when this process is killed outright (platform.KillOnClose).
+            if self.job.handle and not self.job.add(self.child.pid):
+                log.write(f"--- could not tie the brain to the app: {self.job.error} ---\n")
         deadline = time.monotonic() + self.start_timeout
         while time.monotonic() < deadline and not self.stopping:
             if self.child.poll() is not None:

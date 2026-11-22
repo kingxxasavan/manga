@@ -1,8 +1,11 @@
+import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import psutil
+import pytest
 
 from anexis import platform
 from anexis.tools.builtin.system import run_process
@@ -84,7 +87,33 @@ def test_a_program_is_found_by_name_and_a_path_is_left_alone(tmp_path):
     assert platform.find_program(sys.executable) == sys.executable
     assert platform.os.path.isabs(platform.find_program("python3" if not platform.IS_WINDOWS else "python"))
     assert platform.find_program("no-such-program-xyz") == "no-such-program-xyz"
-    tool = tmp_path / "mytool"
-    tool.write_text("#!/bin/sh\n")
+    tool = tmp_path / ("mytool.cmd" if platform.IS_WINDOWS else "mytool")  # Windows finds programs by extension
+    tool.write_text("@echo off\n" if platform.IS_WINDOWS else "#!/bin/sh\n")
     tool.chmod(0o755)
-    assert platform.find_program("mytool", str(tmp_path)) == str(tool)
+    assert platform.find_program("mytool", str(tmp_path)).lower() == str(tool).lower()
+
+
+@pytest.mark.skipif(not platform.IS_WINDOWS, reason="process groups do this job on Linux")
+def test_a_killed_parent_takes_its_job_with_it(tmp_path):
+    """What keeps a crashed or force closed desktop app from leaving its brain
+    running on Windows: every process in the job dies with the job's owner."""
+    parent_code = (
+        "import subprocess, sys, time\n"
+        "from anexis.platform import KillOnClose\n"
+        "job = KillOnClose()\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+        "assert job.add(child.pid), job.error\n"
+        "print(child.pid, flush=True)\n"
+        "time.sleep(120)\n"
+    )
+    parent = subprocess.Popen([sys.executable, "-c", parent_code], stdout=subprocess.PIPE, text=True,
+                              env={**os.environ, "PYTHONPATH": str(Path(platform.__file__).parent.parent)})
+    child = int(parent.stdout.readline())
+    assert platform.is_running(child)
+    parent.kill()  # no clean up runs: TerminateProcess, like Task Manager
+    parent.wait(10)
+    for _ in range(100):
+        if not platform.is_running(child):
+            return
+        time.sleep(0.05)
+    pytest.fail("the child outlived its killed parent")

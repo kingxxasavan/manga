@@ -69,15 +69,21 @@ def available(settings) -> tuple[bool, str]:
 
 
 class JudgeLLM:
-    """The "was that for me?" judge, asked through Anexis's own models: the fast
-    tool model when one is picked, else the small one."""
+    """The "was that for me?" judge, asked through Anexis's own models.
+
+    Hail Mary ran this on a fast model with a token cap. It has to answer
+    inside the attention timeout (1.5 s), so it asks the router's "judge" job:
+    a quick model the owner picked, or one the scout verified answers in time,
+    with hidden reasoning off and no retries. It never falls back to the big
+    chat model: that took 13 s here and made every judgement time out, which
+    let background talk through as commands and cancelled most voice turns."""
 
     def __init__(self, router):
         self.router = router
 
     async def complete(self, messages: list[dict], chain: str = "judge", max_tokens: int = 3, **_) -> str:
-        role = "tools" if getattr(self.router, "has_role", lambda r: False)("tools") else "small"
-        reply = await self.router.chat(role, messages)
+        reply = await self.router.chat("judge", messages, max_tokens=max(8, max_tokens), temperature=0,
+                                       reasoning="off", retries=0)
         return reply.content or ""
 
 

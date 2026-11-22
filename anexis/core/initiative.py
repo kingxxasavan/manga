@@ -144,13 +144,14 @@ class Initiative:
         new = _normal(text)
         return any(difflib.SequenceMatcher(None, new, _normal(old)).ratio() > 0.85 for old in said)
 
-    def _post(self, action: str, text: str, extra: dict | None = None) -> None:
+    def _post(self, action: str, text: str, extra: dict | None = None, now: datetime | None = None) -> None:
         memory = self.app.memory
         memory.ensure_session(INBOX)
         memory.add_message(INBOX, "assistant", text, meta={"initiative": action, **(extra or {})})
         said = [*memory.kv_get(SAID_KEY, [])[-29:], text]
         memory.kv_set(SAID_KEY, said)
-        day = datetime.now().strftime("%Y-%m-%d")
+        # Counted on the same day the limit was checked against (_allowed), even across midnight.
+        day = (now or datetime.now()).strftime("%Y-%m-%d")
         counts = memory.kv_get(COUNT_KEY, {})
         memory.kv_set(COUNT_KEY, {day: counts.get(day, 0) + 1})
         self.app.events.publish({"type": "initiative", "action": action, "text": text, "session_id": INBOX})
@@ -190,15 +191,15 @@ class Initiative:
         self.app.memory.log("initiative", decision)
 
         if action in ("say", "ask"):
-            self._post(action, text)
+            self._post(action, text, now=now)
             return {"action": action, "text": text}
         if self.app.settings.autonomy == "ask":
             offer = f"{text + ' ' if text else ''}I can do this for you: {task}. Want me to? Just say yes here."
-            self._post("offer", offer, {"task": task})
+            self._post("offer", offer, {"task": task}, now=now)
             return {"action": "offer", "text": offer, "task": task}
-        return await self._do(task, text)
+        return await self._do(task, text, now)
 
-    async def _do(self, task: str, text: str) -> dict:
+    async def _do(self, task: str, text: str, now: datetime | None = None) -> dict:
         """Does a task on its own, then reports it in its chat."""
         async def no(tool, args, reason) -> bool:
             return False  # nobody is there to say yes, so anything that has to ask is skipped
@@ -208,6 +209,6 @@ class Initiative:
             session, f"Do this on your own now, then report in two sentences what you did: {task}", confirm=no)
         done = (result.get("text") or result.get("error") or "").strip()
         report = f"I did this on my own: {task}.\n\n{done}"
-        self._post("did", report, {"task": task, "session": session})
+        self._post("did", report, {"task": task, "session": session}, now=now)
         self.app.events.publish({"type": "task_done", "text": f"{task}. {done[:160]}"})
         return {"action": "did", "task": task, "text": done}

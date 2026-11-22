@@ -7,7 +7,8 @@ import os
 import sys
 import tempfile
 
-from anexis.platform import find_program, kill_tree, shell_argv, spawn_kwargs
+from anexis.platform import find_program, kill_tree, program_argv, shell_argv, spawn_kwargs
+from anexis.security.env import safe_env
 from anexis.tools.base import DANGER, WRITE, Tool, ToolContext, params, text
 from anexis.tools.permissions import resolve
 
@@ -67,7 +68,7 @@ async def run_process(argv: list[str] | str, cwd, timeout: float, env: dict | No
     else:
         from anexis.tools.mcp_client import tool_path
 
-        argv = [find_program(str(argv[0]), tool_path()), *argv[1:]]
+        argv = [*program_argv(find_program(str(argv[0]), tool_path())), *argv[1:]]
     proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
     try:
         out, _ = await asyncio.wait_for(proc.communicate(stdin), timeout)
@@ -89,6 +90,11 @@ def _report(code: int | None, output: str, timeout: float, limit: int) -> str:
     return f"exit code {code}\n{output}".rstrip()
 
 
+def _child_env(ctx: ToolContext) -> dict:
+    """What a command the model wrote may see: the environment minus secrets (security/env.py)."""
+    return safe_env(allow=getattr(ctx.settings, "pass_env", ()))
+
+
 async def run_shell(args: dict, ctx: ToolContext) -> str:
     command = str(args.get("command", "")).strip()
     if not command:
@@ -96,7 +102,7 @@ async def run_shell(args: dict, ctx: ToolContext) -> str:
     cwd = resolve(args.get("cwd") or ".", ctx.settings.workspace)
     cwd.mkdir(parents=True, exist_ok=True)
     timeout = min(float(args.get("timeout") or 120), 1800)
-    code, output = await run_process(command, cwd, timeout)
+    code, output = await run_process(command, cwd, timeout, env=_child_env(ctx))
     return _report(code, output, timeout, ctx.settings.tool_output_chars)
 
 
@@ -109,7 +115,7 @@ async def run_python(args: dict, ctx: ToolContext) -> str:
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
         f.write(code)
     try:
-        status, output = await run_process([sys.executable, f.name], ctx.settings.workspace, timeout)
+        status, output = await run_process([sys.executable, f.name], ctx.settings.workspace, timeout, env=_child_env(ctx))
     finally:
         os.unlink(f.name)
     return _report(status, output, timeout, ctx.settings.tool_output_chars)

@@ -1,10 +1,15 @@
 import asyncio
 import json
+import sys
 
 import pytest
 import websockets
 
 from anexis.desktop.terminal import open_terminal
+
+# These drive /bin/sh and stty. On Windows the deck's terminal is PowerShell in a
+# ConPTY (pywinpty, from the desktop extra); the socket and token checks below run everywhere.
+posix_shell = pytest.mark.skipif(sys.platform == "win32", reason="needs /bin/sh and a POSIX pty")
 
 
 async def read_until(term, needle: bytes, seconds: float = 15) -> bytes:
@@ -19,6 +24,7 @@ async def read_until(term, needle: bytes, seconds: float = 15) -> bytes:
 
 
 @pytest.mark.parametrize("plain", [False, True])
+@posix_shell
 async def test_a_command_typed_into_the_terminal_runs(tmp_path, plain):
     term = open_terminal(tmp_path, 80, 24, argv=["/bin/sh"], plain=plain)
     try:
@@ -31,6 +37,7 @@ async def test_a_command_typed_into_the_terminal_runs(tmp_path, plain):
     term.close()  # closing twice is fine
 
 
+@posix_shell
 async def test_a_real_terminal_knows_its_size(tmp_path):
     term = open_terminal(tmp_path, 91, 33, argv=["/bin/sh"])
     try:
@@ -40,6 +47,7 @@ async def test_a_real_terminal_knows_its_size(tmp_path):
         term.close()
 
 
+@posix_shell
 async def test_read_returns_empty_when_the_shell_ends(tmp_path):
     term = open_terminal(tmp_path, 80, 24, argv=["/bin/sh"])
     term.write(b"exit\r")
@@ -55,6 +63,7 @@ async def connect(client, token="", **hello):
     return ws
 
 
+@posix_shell
 async def test_the_terminal_socket_runs_a_shell(live, settings):
     settings.token = "s3cret"
     _, client = await live()

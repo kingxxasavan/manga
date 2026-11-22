@@ -70,8 +70,11 @@ class Learner:
         except Exception:
             return None
 
-    async def learn(self, user_text: str, assistant_text: str) -> list[dict]:
-        """Returns the list of changes made, each also written to the event log."""
+    async def learn(self, user_text: str, assistant_text: str, origin: dict | None = None) -> list[dict]:
+        """Returns the list of changes made, each also written to the event log.
+        `origin` (session and message ids) is stored with every memory this
+        adds, so Anexis can later say where it learned something."""
+        self._origin = origin
         if len(words(user_text)) < 4:
             return []
         query = await self._embed([user_text], "query")
@@ -126,7 +129,8 @@ class Learner:
             return None
 
         if action == "replace" and target in shown:
-            new_id = self.memory.supersede(target, body, op.get("kind") if op.get("kind") in KINDS else None)
+            new_id = self.memory.supersede(target, body, op.get("kind") if op.get("kind") in KINDS else None,
+                                           origin=getattr(self, "_origin", None))
             fresh.append(new_id)
             return {"op": "replace", "id": new_id, "old": target, "text": body}
 
@@ -143,6 +147,7 @@ class Learner:
         new_id = self.memory.add(
             kind, body, confidence=0.85 if kind == "lesson" else 0.6,
             importance=max(importance, 0.8) if kind == "lesson" else importance,
+            origin=getattr(self, "_origin", None),
         )
         fresh.append(new_id)
         return {"op": "add", "id": new_id, "memory_kind": kind, "text": body}

@@ -196,7 +196,7 @@ async def test_a_crash_while_learning_is_logged_and_never_reaches_the_owner(sett
     settings.learn = True
 
     class BrokenLearner:
-        async def learn(self, user_text, reply):
+        async def learn(self, user_text, reply, **_):
             raise RuntimeError("disk full")
 
     agent.learner = BrokenLearner()

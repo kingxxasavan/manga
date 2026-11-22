@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+from anexis.security.shell_policy import assess
 from anexis.tools.base import DANGER, SAFE, Tool
 
 # Argument names that hold a file or folder path, across built in and MCP tools.
@@ -27,7 +29,17 @@ def inside(path: str, workspace: Path) -> bool:
 
 
 def _from_uri(value: str) -> str:
-    return unquote(urlparse(value).path) if value.startswith("file://") else value
+    """A file:// link as a path, Windows links included: file:///C:/Users/x
+    and the sloppier file://C:/Users/x both mean C:/Users/x, not /C:/Users/x."""
+    if not value.startswith("file://"):
+        return value
+    parsed = urlparse(value)
+    path = unquote(parsed.path)
+    if re.match(r"[A-Za-z]:", parsed.netloc):  # file://C:/x, or file://C:\x\y/z with Windows slashes
+        path = unquote(parsed.netloc) + path
+    if re.match(r"^/[A-Za-z]:", path):
+        path = path[1:]
+    return path
 
 
 def _looks_like_path(value: str) -> bool:
@@ -57,6 +69,11 @@ def _paths(args, under_path_key: bool = False) -> list[str]:
 
 def decide(tool: Tool, args: dict, settings) -> tuple[str, str]:
     """Returns ("allow" or "ask", reason)."""
+    risk = assess(tool.name, args if isinstance(args, dict) else {})
+    if risk.needs_yes and getattr(settings, "confirm_risky", True):
+        # Before any override and before full control: a command that deletes,
+        # publishes or changes the system's security always gets a yes first.
+        return "ask", f"{risk.level.replace('_', ' ')}: {risk.reason}"
     override = settings.permissions.get(tool.name)
     if override in ("allow", "ask"):
         return override, "set in your config"

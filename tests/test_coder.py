@@ -1,4 +1,5 @@
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -117,7 +118,7 @@ async def test_fallback_writes_files_runs_them_and_reports(settings, memory):
     coder, router = fallback(
         settings, memory,
         call("write_file", path="hello.py", content="print('hi from anexis')"),
-        call("run", command="python3 hello.py"),
+        call("run", command=("python" if sys.platform == "win32" else "python3") + " hello.py"),
         "Made hello.py and ran it.",
     )
     result = await coder.run("make a hello script", project)

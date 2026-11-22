@@ -60,7 +60,10 @@ def test_dot_dot_cannot_sneak_out_of_the_workspace(settings):
 
 def test_a_symlink_pointing_outside_the_workspace_asks(settings, tmp_path):
     settings.workspace.mkdir(parents=True)
-    (settings.workspace / "link").symlink_to(tmp_path)
+    try:
+        (settings.workspace / "link").symlink_to(tmp_path, target_is_directory=True)
+    except OSError:  # Windows only lets administrators or developer mode make links
+        pytest.skip("this account may not create symbolic links")
     assert decide(tool("t", tier=WRITE), {"path": "link/secret.txt"}, settings)[0] == "ask"
 
 
@@ -160,21 +163,22 @@ async def test_find_tools_lists_tools_by_what_they_do(registry, ctx):
 
 async def test_cancelling_a_running_command_kills_it(tmp_path):
     import asyncio
-    import os
+    import sys
+
+    import psutil
 
     from anexis.tools.builtin.system import run_process
 
-    task = asyncio.create_task(run_process("echo $$ > pid; sleep 30", tmp_path, 60))
+    line = ("$PID | Out-File -Encoding ascii pid; Start-Sleep 30" if sys.platform == "win32" else "echo $$ > pid; sleep 30")
+    task = asyncio.create_task(run_process(line, tmp_path, 60))
     while not (tmp_path / "pid").exists() or not (tmp_path / "pid").read_text().strip():
         await asyncio.sleep(0.02)
     pid = int((tmp_path / "pid").read_text())
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    for _ in range(50):
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+    for _ in range(100):
+        if not psutil.pid_exists(pid):
             return
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0.05)
     pytest.fail("the command kept running after it was cancelled")

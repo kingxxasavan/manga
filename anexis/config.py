@@ -15,9 +15,31 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
-# Model roles: chat (talking and tools), coder (fallback code writing),
-# small (memory extraction and summaries), embed (meaning search).
+# Model roles: chat (talking and tools), tools (fast tool picking), coder
+# (fallback code writing), small (memory extraction and summaries), judge (the
+# voice's instant "was that for me?"), embed (meaning search), vision.
+#
+# The two cloud providers Anexis is allowed to use, in the order they are
+# tried: NVIDIA NIM first, Ollama Cloud as the fallback. Cloud model names are
+# not written here on purpose: providers retire them (the old defaults here
+# answer 404 and 410 today). The model scout (llm/scout.py) finds models that
+# really answer on this account and remembers them. Ollama on this computer is
+# last: local, free, and only there when it is installed.
+OLLAMA_CLOUD_URL = "https://ollama.com/v1"
 DEFAULT_PROVIDERS = [
+    {
+        "name": "nvidia",
+        "base_url": "https://integrate.api.nvidia.com/v1",
+        "api_key_env": "NVIDIA_API_KEY",
+        "embed_input_type": True,
+        "models": {},
+    },
+    {
+        "name": "ollama-cloud",
+        "base_url": OLLAMA_CLOUD_URL,
+        "api_key_env": "OLLAMA_API_KEY",
+        "models": {},
+    },
     {
         "name": "ollama",
         "base_url": "http://localhost:11434/v1",
@@ -27,18 +49,6 @@ DEFAULT_PROVIDERS = [
             "coder": "qwen2.5-coder:7b",
             "small": "qwen3:4b",
             "embed": "nomic-embed-text",
-        },
-    },
-    {
-        "name": "nvidia",
-        "base_url": "https://integrate.api.nvidia.com/v1",
-        "api_key_env": "NVIDIA_API_KEY",
-        "embed_input_type": True,
-        # One model known to support tool calling does every job here. A role
-        # that is not listed uses the chat model. Swap in others in anexis.toml.
-        "models": {
-            "chat": "meta/llama-3.3-70b-instruct",
-            "embed": "nvidia/nv-embedqa-e5-v5",
         },
     },
 ]
@@ -76,6 +86,19 @@ class Settings:
     providers: list[Provider] = field(default_factory=list)
     request_timeout: float = 300.0
     provider_cooldown: float = 60.0
+    # Model gateway (llm/router.py). Short trouble is retried this many times,
+    # waiting llm_backoff, then twice that, up to llm_backoff_cap seconds.
+    llm_retries: int = 2
+    llm_backoff: float = 0.5
+    llm_backoff_cap: float = 8.0
+    quota_cooldown: float = 1800.0      # out of credits or a bad key: rest that provider this long
+    missing_model_ttl: float = 21600.0  # a model that answered "gone" is skipped this long
+    # Add Ollama Cloud as the fallback when its key is set and the config does not name it.
+    auto_fallback: bool = True
+    # The model scout (llm/scout.py): checks models really answer, fills empty jobs.
+    scout: bool = True
+    scout_hours: float = 6.0
+    judge_budget_ms: int = 2500  # a voice judge model slower than this is not used
 
     recall_k: int = 8
     history_messages: int = 24
@@ -88,6 +111,11 @@ class Settings:
 
     max_steps: int = 8
     max_tools: int = 12
+    # Every turn is bounded (core/agent.py): tool calls, wall clock, and the
+    # characters sent to the model (old tool output is shortened past this).
+    max_tool_calls: int = 40
+    max_turn_seconds: float = 900.0
+    turn_context_chars: int = 120_000
     tool_output_chars: int = 6000
     confirm_timeout: float = 300.0
     # "ask": risky tools wait for a yes. "full": every tool runs without asking.
@@ -101,6 +129,13 @@ class Settings:
     autonomy_daily: int = 6
     # tool name -> "allow" or "ask", to loosen or tighten one tool
     permissions: dict[str, str] = field(default_factory=dict)
+    # Destructive and privileged commands (security/shell_policy.py) wait for a
+    # yes even under full control. Turning this off is a deliberate choice in
+    # anexis.toml ([security] confirm_risky = false), never a side effect.
+    confirm_risky: bool = True
+    # Secret-looking environment variables model-driven programs may still see,
+    # e.g. ["GITHUB_TOKEN"]. The Anexis token itself never passes.
+    pass_env: tuple = ()
 
     claude_bin: str = "claude"
     claude_model: str = ""          # empty means Claude Code's own default, its best model
@@ -236,7 +271,7 @@ def load_settings(env: Mapping[str, str] | None = None, config_path=_UNSET) -> S
         if key in cfg:
             flat[key] = cfg[key]
     flat.update({k: v for k, v in section("server").items() if k in ("host", "port", "ui")})
-    for name in ("memory", "agent", "coder", "voice", "llm", "tools"):
+    for name in ("memory", "agent", "coder", "voice", "llm", "tools", "security"):
         flat.update(section(name))
     flat["permissions"] = dict(section("permissions"))
     if "providers" in cfg:
@@ -262,4 +297,20 @@ def load_settings(env: Mapping[str, str] | None = None, config_path=_UNSET) -> S
     unknown = sorted(k for k in flat if k not in known)
     if unknown:
         raise ValueError(f"Unknown settings in config: {', '.join(unknown)}")
+    if "providers" in flat and flat.get("auto_fallback", True):
+        flat["providers"] = with_fallback(flat["providers"], merged)
     return Settings(**flat)
+
+
+def with_fallback(providers: list[Provider], env: Mapping[str, str]) -> list[Provider]:
+    """NVIDIA NIM is the primary and Ollama Cloud the fallback. A config that
+    lists providers by hand but leaves Ollama Cloud out, while its key is set,
+    gets it added last, so one NVIDIA outage is never the end of the answer.
+    Its models are found by the scout, never guessed here."""
+    if any(p.base_url.rstrip("/") == OLLAMA_CLOUD_URL for p in providers):
+        return providers
+    raw = next(p for p in DEFAULT_PROVIDERS if p["name"] == "ollama-cloud")
+    fallback = _provider(raw, env)
+    if not fallback.active or any(p.name == fallback.name for p in providers):
+        return providers
+    return [*providers, fallback]

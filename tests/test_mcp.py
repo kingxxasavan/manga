@@ -45,7 +45,7 @@ def test_manifest_builds_pinned_launch_commands(settings):
 """)
     fs, git, word = load_manifest(settings)
     npx, *rest = launch_command(fs, settings)
-    assert Path(npx).name == "npx" and rest == ["-y", "@scope/server-fs@2.3.0", str(settings.workspace)]
+    assert Path(npx).stem.lower() == "npx" and rest == ["-y", "@scope/server-fs@2.3.0", str(settings.workspace)]
     uvx, *rest = launch_command(git, settings)
     assert Path(uvx).stem == "uvx" and rest == ["--from", "mcp-server-git==2026.11.11", "mcp-server-git"]
     assert launch_command(word, settings)[-1] == "word_mcp_server"
@@ -132,14 +132,16 @@ def test_tool_servers_prefer_the_node_the_installer_put_in_the_home_folder(setti
     from anexis.tools.mcp_client import _server_env, node_dir
 
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # what Path.home() reads on Windows
     manifest(settings, "servers:\n  - {name: fs, type: npm, package: p, version: '1'}\n")
     spec = load_manifest(settings)[0]
     assert str(node_dir()) not in _server_env(spec, settings)["PATH"]  # not there yet
     node_dir().mkdir(parents=True)
-    (node_dir() / "npx").write_text("#!/bin/sh\n")
-    (node_dir() / "npx").chmod(0o755)
-    assert _server_env(spec, settings)["PATH"].startswith(str(node_dir()) + ":")
-    assert launch_command(spec, settings)[0] == str(node_dir() / "npx")
+    npx = node_dir() / ("npx.cmd" if sys.platform == "win32" else "npx")  # Windows finds programs by extension
+    npx.write_text("@echo off\n" if sys.platform == "win32" else "#!/bin/sh\n")
+    npx.chmod(0o755)
+    assert _server_env(spec, settings)["PATH"].startswith(str(node_dir()) + os.pathsep)
+    assert launch_command(spec, settings)[0].lower() == str(npx).lower()
 
 
 async def test_with_outside_tools_off_no_tool_server_is_started(settings):
@@ -246,6 +248,9 @@ def fake_npm(folder, monkeypatch):
         "open(os.path.join(pkg, 'dist', 'index.js'), 'w').write('// server')\n"
     )
     script.chmod(0o755)
+    if sys.platform == "win32":  # Windows cannot start a script without an extension: give it a .cmd wrapper
+        script.rename(bin_dir / "npm_fake.py")
+        (bin_dir / "npm.cmd").write_text(f'@"{sys.executable}" "{bin_dir / "npm_fake.py"}" %*\n')
     monkeypatch.setattr(mcp_client, "tool_path", lambda: str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
 
 
@@ -257,7 +262,7 @@ async def test_an_npm_server_is_installed_once_then_started_with_node(settings, 
     fake_npm(tmp_path, monkeypatch)
     manifest(settings, "servers:\n  - {name: fs, type: npm, package: '@scope/server-fs', version: '2.3.0', bin: server-fs, args: ['{workspace}']}\n")
     (spec,) = load_manifest(settings)
-    assert Path(launch_command(spec, settings)[0]).name == "npx"          # not installed yet
+    assert Path(launch_command(spec, settings)[0]).stem.lower() == "npx"  # not installed yet
     entry = await mcp_client.npm_install(spec, settings, io.StringIO())
     assert entry.name == "index.js" and "_scope_server-fs_2.3.0" in str(entry)
     node, script, *rest = launch_command(spec, settings)

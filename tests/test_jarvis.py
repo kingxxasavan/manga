@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -17,7 +18,8 @@ async def talk(client, home: Path, *lines: str, token: str = "") -> str:
     (home / ".jarvis.json").write_text(json.dumps({"url": client.url, "token": token}))
     proc = await asyncio.create_subprocess_exec(
         sys.executable, str(ROOT / "jarvis.py"), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT, env={"HOME": str(home), "USERPROFILE": str(home), "PATH": "/usr/bin:/bin"},
+        stderr=asyncio.subprocess.STDOUT, env={"HOME": str(home), "USERPROFILE": str(home), "PATH": "/usr/bin:/bin", "PYTHONIOENCODING": "utf-8",
+                                               **{k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ}},
     )
     out, _ = await asyncio.wait_for(proc.communicate(("\n".join(lines) + "\n").encode()), 60)
     return out.decode()

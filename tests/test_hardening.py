@@ -40,6 +40,7 @@ def test_the_real_five_hour_limit_message_is_recognized(settings, memory):
     assert ClaudeRunner(settings, memory)._classify(0, envelope).limited
 
 
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="changing the time zone of a running process needs tzset (not on Windows)")
 def test_a_reset_time_given_in_utc_is_read_as_utc(monkeypatch):
     monkeypatch.setenv("TZ", "America/Los_Angeles")  # the server is somewhere else
     time.tzset()

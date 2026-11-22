@@ -28,8 +28,8 @@ class FakeRouter:
         self.embedder = embedder
         self.last_errors = {}
 
-    async def chat(self, role, messages, tools=None, on_text=None):
-        self.calls.append({"role": role, "messages": [dict(m) for m in messages], "tools": tools or []})
+    async def chat(self, role, messages, tools=None, on_text=None, **knobs):
+        self.calls.append({"role": role, "messages": [dict(m) for m in messages], "tools": tools or [], "knobs": knobs})
         queue = self.roles.get(role, self.script)
         if not queue:
             raise AllProvidersFailed("script ran out")

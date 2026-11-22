@@ -1,5 +1,6 @@
 import re
 import stat
+import sys
 
 import pytest
 
@@ -96,6 +97,7 @@ def test_the_recommended_preset_fits_the_machine(machine, env, expected):
 # ---- the .env file -----------------------------------------------------------
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows keeps files in the user profile private; chmod means nothing there")
 def test_keys_are_written_to_a_private_file(tmp_path):
     path = tmp_path / ".env"
     update_env_file(path, {"NVIDIA_API_KEY": "nvapi-abc"})

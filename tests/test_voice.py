@@ -1,4 +1,6 @@
 import io
+import sys
+import tempfile
 import wave
 from pathlib import Path
 from types import SimpleNamespace
@@ -6,6 +8,10 @@ from types import SimpleNamespace
 from anexis.voice import Voice, speakable
 
 FAKE_PIPER = str(Path(__file__).parent / "fake_piper.py")
+if sys.platform == "win32":  # Windows only starts programs with a known extension: a .cmd wrapper
+    _wrapper = Path(tempfile.mkdtemp(prefix="anexis-piper-")) / "piper.cmd"
+    _wrapper.write_text(f'@"{sys.executable}" "{FAKE_PIPER}" %*\n')
+    FAKE_PIPER = str(_wrapper)
 
 
 def wav_bytes():

@@ -28,6 +28,9 @@ class AnexisApp:
         self.memory = Memory(settings.db_path)
         self.events = EventBus()
         self.router = router or Router(settings)
+        self.scout = None
+        if isinstance(self.router, Router):
+            self._wire_router()
         self.registry = Registry()
         register_builtin(self.registry, settings)
         self.claude = ClaudeRunner(settings, self.memory)
@@ -35,11 +38,53 @@ class AnexisApp:
         self.registry.add(make_code_tool(self.claude, self.fallback))
         self.mcp = MCPManager(settings, self.registry)
         self.learner = Learner(self.memory, self.router)
-        self.agent = Agent(settings, self.memory, self.router, self.registry, self.learner, self.events)
+        from anexis.core.tasks import TaskStore
+
+        self.tasks = TaskStore(self.memory, self.events.publish)
+        self.agent = Agent(settings, self.memory, self.router, self.registry, self.learner, self.events, self.tasks)
         self._voice = None
         self._sync_transport = None  # tests stand in for the school server here
         self.wake = None  # the "hey Jarvis" listener, when it is on (voice/wake.py)
         self._tasks: list[asyncio.Task] = []
+
+    def _wire_router(self) -> None:
+        """The model gateway reports to the rest of Anexis: every call goes to
+        the usage table, every switch and provider problem to the deck and the
+        event log, and the models the scout verified last time are used from
+        the very first request."""
+        from anexis.llm.scout import ModelScout
+
+        def on_event(event: dict) -> None:
+            self.events.publish(event)
+            if event.get("type") in ("provider_switch", "provider_restored", "provider_problem", "model_unavailable"):
+                self.memory.log(event["type"], {k: v for k, v in event.items() if k != "type"})
+
+        self.router.on_event = on_event
+        self.router.usage_sink = self.memory.record_usage
+        self.scout = ModelScout(self.router, self.memory, self.settings, publish=self.events.publish)
+        try:
+            self.scout.load()
+        except Exception as e:  # a bad saved pick must never stop Anexis starting
+            self.memory.log("scout_load_failed", {"error": str(e)[:300]})
+
+    async def scout_now(self, force: bool = False) -> dict:
+        """One scout round, then vectors for any memory the (new) embedding model has not seen."""
+        if self.scout is None:
+            return {"providers": {}, "skipped": "this router has no scout"}
+        report = await self.scout.run(force=force)
+        from anexis.memory.consolidate import backfill_vectors
+
+        report["embedded"] = await backfill_vectors(self.memory, self.router)
+        return report
+
+    async def _scout_loop(self) -> None:
+        await asyncio.sleep(2)  # let the server answer first
+        while True:
+            try:
+                await self.scout_now()
+            except Exception as e:  # checking models must never take anything else down
+                self.memory.log("scout_failed", {"error": f"{type(e).__name__}: {e}"[:300]})
+            await asyncio.sleep(max(0.25, self.settings.scout_hours) * 3600)
 
     @property
     def voice(self):
@@ -50,6 +95,9 @@ class AnexisApp:
         return self._voice
 
     async def start(self) -> None:
+        interrupted = self.tasks.recover()
+        if interrupted:  # work cut off by the last stop: say so, it can be resumed
+            self.memory.log("tasks_interrupted", {"ids": interrupted})
         if self.settings.seed_owner:
             from anexis.profile.seed import seed_owner
 
@@ -62,6 +110,8 @@ class AnexisApp:
         # Tool servers can take a while the first time (they download), so the
         # server answers right away and tools join as they come up.
         self._tasks.append(asyncio.create_task(self._start_tools()))
+        if self.scout is not None and self.settings.scout:
+            self._tasks.append(asyncio.create_task(self._scout_loop()))
         if self.settings.consolidate_minutes > 0:
             self._tasks.append(asyncio.create_task(self._upkeep()))
         if self.settings.ui and self.settings.ui_dir.is_dir():

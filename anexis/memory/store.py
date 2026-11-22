@@ -18,6 +18,8 @@ from pathlib import Path
 
 import numpy as np
 
+from anexis.memory.migrations import migrate
+
 DAY = 86400.0
 KINDS = ("fact", "preference", "habit", "project", "class", "person", "task", "lesson")
 CONFIDENCE_FLOOR = 0.2
@@ -173,6 +175,7 @@ class MemoryRow:
     use_count: int
     superseded_by: int | None
     score: float = 0.0
+    origin: str | None = None  # JSON: where this came from (conversation, message, how)
 
     def public(self) -> dict:
         return {
@@ -213,6 +216,7 @@ class Memory:
             self.db.executescript(SCHEMA)
             self._add_sync_columns()
             self.db.commit()
+            self.migration = migrate(self.db, self.path)
         self.db.row_factory = sqlite3.Row
         self._vec_cache: dict[str, tuple[list[int], np.ndarray]] = {}
         self._words_cache: set[str] | None = None
@@ -344,14 +348,16 @@ class Memory:
         pinned: bool = False,
         key: str | None = None,
         now: float | None = None,
+        origin: dict | None = None,
     ) -> int:
         if kind not in KINDS:
             kind = "fact"
         now = now or time.time()
         cur = self.db.execute(
             "INSERT INTO memories (kind, text, confidence, importance, source, key, pinned, "
-            "created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-            (kind, text.strip(), _clamp(confidence), _clamp(importance), source, key, int(pinned), now, now),
+            "created_at, updated_at, origin) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (kind, text.strip(), _clamp(confidence), _clamp(importance), source, key, int(pinned), now, now,
+             json.dumps(origin) if origin else None),
         )
         self.db.commit()
         self._words_cache = None
@@ -399,7 +405,7 @@ class Memory:
         )
         self.db.commit()
 
-    def supersede(self, old_id: int, text: str, kind: str | None = None) -> int:
+    def supersede(self, old_id: int, text: str, kind: str | None = None, origin: dict | None = None) -> int:
         """Replace a memory that changed. The old row is kept and points at the new one."""
         old = self.get(old_id)
         if old is None:
@@ -412,6 +418,7 @@ class Memory:
             source=old.source,
             pinned=old.pinned,
             key=old.key,
+            origin={**(origin or {}), "replaces": old_id},
         )
         self.db.execute("UPDATE memories SET superseded_by=?, key=NULL WHERE id=?", (new_id, old_id))
         self.db.commit()
@@ -634,6 +641,92 @@ class Memory:
         self.db.execute("INSERT OR REPLACE INTO kv (key, value) VALUES (?,?)", (key, json.dumps(value)))
         self.db.commit()
 
+    # ---- provenance: why Anexis believes something ------------------------
+
+    def provenance(self, memory_id: int) -> dict | None:
+        """Where a memory came from: how it was learned, the conversation and
+        the owner's own words that taught it, and the older versions it replaced."""
+        row = self.get(memory_id)
+        if row is None:
+            return None
+        try:
+            origin = json.loads(row.origin) if row.origin else {}
+        except ValueError:
+            origin = {}
+        out: dict = {**row.public(), "source": row.source, "created_at": row.created_at, "updated_at": row.updated_at,
+                     "origin": origin, "said": None, "history": []}
+        if origin.get("message"):
+            said = self.db.execute("SELECT session_id, role, content, created_at FROM messages WHERE id=?",
+                                   (origin["message"],)).fetchone()
+            if said:
+                out["said"] = {"session_id": said["session_id"], "role": said["role"],
+                               "text": said["content"][:1000], "at": said["created_at"]}
+        older = self.db.execute("SELECT id, text, created_at FROM memories WHERE superseded_by=? ORDER BY id",
+                                (memory_id,)).fetchall()
+        out["history"] = [{"id": r["id"], "text": r["text"], "at": r["created_at"]} for r in older]
+        if not origin:
+            out["origin"] = {"via": SOURCE_ABOUT.get(row.source, row.source)}
+        return out
+
+    # ---- model usage --------------------------------------------------------
+
+    def record_usage(self, entry: dict) -> None:
+        self.db.execute(
+            "INSERT INTO model_usage (at, provider, model, role, call, ok, input_tokens, output_tokens, "
+            "reasoning_tokens, cached_tokens, ms, retries, items, error_kind) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (entry.get("at") or time.time(), entry.get("provider", ""), entry.get("model", ""), entry.get("role", ""),
+             entry.get("call", "chat"), int(bool(entry.get("ok"))), int(entry.get("input") or 0),
+             int(entry.get("output") or 0), int(entry.get("reasoning") or 0), int(entry.get("cached") or 0),
+             float(entry.get("ms") or 0), int(entry.get("retries") or 0), int(entry.get("items") or 0),
+             str(entry.get("error_kind") or "")),
+        )
+        self.db.commit()
+
+    def usage_summary(self, since: float) -> dict:
+        """Model calls since a time, per provider, model and job, with totals."""
+        rows = self.db.execute(
+            "SELECT provider, model, role, COUNT(*) AS calls, SUM(1-ok) AS failed, SUM(input_tokens) AS input, "
+            "SUM(output_tokens) AS output, SUM(reasoning_tokens) AS reasoning, SUM(cached_tokens) AS cached, "
+            "SUM(retries) AS retries, AVG(CASE WHEN ok THEN ms END) AS avg_ms "
+            "FROM model_usage WHERE at>=? GROUP BY provider, model, role ORDER BY calls DESC",
+            (since,),
+        ).fetchall()
+        lines = []
+        for r in rows:
+            line = dict(r)
+            line["avg_ms"] = round(line["avg_ms"], 1) if line["avg_ms"] is not None else None
+            lines.append(line)
+        totals = {k: sum((line[k] or 0) for line in lines)
+                  for k in ("calls", "failed", "input", "output", "reasoning", "cached", "retries")}
+        return {"since": since, "totals": totals, "by_model": lines}
+
+    # ---- audit: every tool decision, kept for good --------------------------
+
+    def audit(self, entry: dict) -> None:
+        self.db.execute(
+            "INSERT INTO audit_log (at, session_id, task_id, tool, args, risk, verdict, reason, outcome, ms, preview) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (entry.get("at") or time.time(), entry.get("session_id"), entry.get("task_id"), entry.get("tool", ""),
+             json.dumps(entry.get("args") or {})[:4000], entry.get("risk", ""), entry.get("verdict", ""),
+             str(entry.get("reason") or "")[:500], entry.get("outcome", ""), entry.get("ms"),
+             str(entry.get("preview") or "")[:500]),
+        )
+        self.db.commit()
+
+    def audit_entries(self, limit: int = 100, tool: str | None = None) -> list[dict]:
+        sql, args = "SELECT * FROM audit_log", []
+        if tool:
+            sql += " WHERE tool=?"
+            args.append(tool)
+        rows = self.db.execute(sql + " ORDER BY id DESC LIMIT ?", (*args, limit)).fetchall()
+        return [{**dict(r), "args": json.loads(r["args"] or "{}")} for r in rows]
+
+
+SOURCE_ABOUT = {
+    "about_me": "About Me", "told": "the owner asked for it to be remembered",
+    "style": "learned from how the owner writes", "learned": "learned in a conversation",
+}
+
 
 def _clamp(value) -> float:
     try:
@@ -657,4 +750,5 @@ def _row(r: sqlite3.Row) -> MemoryRow:
         last_used_at=r["last_used_at"],
         use_count=r["use_count"],
         superseded_by=r["superseded_by"],
+        origin=r["origin"] if "origin" in r.keys() else None,  # noqa: SIM118 (`in` on a Row checks values)
     )
